@@ -15,6 +15,9 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 
+# ─── 切换到脚本所在目录 ─────────────────────────────────────
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
 from ddns import run_once, log as ddns_log
 
 # ─── 加载配置 ───────────────────────────────────────────────────
@@ -31,7 +34,41 @@ DEGRADE_THRESHOLD = int(os.getenv("DEGRADE_THRESHOLD", "5"))    # 连续失败�
 DEGRADE_INTERVAL = int(os.getenv("DEGRADE_INTERVAL", "3600"))  # 降级后的轮询间隔（秒），默认 1 小时
 
 # ─── 日志 ────────────────────────────────────────────────────────
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ddns.log")
+
+_log_formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+
+class _NoLockFileHandler(logging.Handler):
+    """不持有文件锁的日志 Handler，每次写入以追加模式打开，允许随时删除日志文件。"""
+
+    def __init__(self, filename: str):
+        super().__init__()
+        self._filename = filename
+
+    def emit(self, record: str) -> None:
+        try:
+            with open(self._filename, "a", encoding="utf-8") as f:
+                f.write(self.format(record) + "\n")
+        except Exception:
+            self.handleError(record)
+
+
+# 给 ddns 和 watch logger 添加文件输出，不附加到 root logger 避免传播重复
+_file_handler = _NoLockFileHandler(LOG_FILE)
+_file_handler.setFormatter(_log_formatter)
+
 log = logging.getLogger("watch")
+log.addHandler(_file_handler)
+
+# ddns 模块的 logger 也加上同一文件 handler
+logging.getLogger("ddns").addHandler(_file_handler)
+
+# 心跳计数器：每 HEARTBEAT_INTERVAL 轮记录一次心跳日志
+HEARTBEAT_INTERVAL = 12  # 默认 POLL_INTERVAL=300s 时，12轮=1小时
 
 
 def _probe_connectivity_simple() -> bool:
@@ -122,36 +159,47 @@ def watch_loop():
     )
 
     consecutive_failures = 0
+    loop_count = 0
 
     while True:
+        loop_count += 1
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log.info(f"── [{now}] 开始一轮检测 ──")
 
         # 1. 网络连通性探测
         if not check_connectivity():
-            log.warning("⏳ 网络不可达，等待下一轮")
             consecutive_failures += 1
+            log.warning(f"⏳ 网络不可达（连续 {consecutive_failures} 轮）")
             _sleep_or_degrade(consecutive_failures)
             continue
 
         # 2. 执行 DDNS 检测（带重试）
+        changed = False
         success = False
         for attempt in range(1, PROBE_RETRIES + 1):
-            log.info(f"DDNS 检测 (第 {attempt}/{PROBE_RETRIES} 次)")
-            if run_once():
+            result = run_once()
+            if result is True:
+                success = True
+                break
+            elif result is None:
+                # run_once 返回 None 表示被跳过（如 VPN），不计入失败
                 success = True
                 break
             if attempt < PROBE_RETRIES:
-                log.info(f"等待 {PROBE_RETRY_DELAY}s 后重试...")
                 time.sleep(PROBE_RETRY_DELAY)
 
         if success:
+            if consecutive_failures > 0:
+                log.info(f"✅ 已恢复（连续失败 {consecutive_failures} 轮后成功）")
             consecutive_failures = 0
         else:
             consecutive_failures += 1
-            log.error(f"❌ 本轮 DDNS 检测失败（连续 {consecutive_failures} 轮）")
+            log.error(f"❌ DDNS 检测失败（连续 {consecutive_failures} 轮）")
 
-        # 3. 等待下一轮（失败过多则降级间隔）
+        # 3. 心跳日志（仅每 HEARTBEAT_INTERVAL 轮记录一次）
+        if loop_count % HEARTBEAT_INTERVAL == 0:
+            log.info(f"💓 心跳运行中（已运行 {loop_count} 轮，连续失败 {consecutive_failures} 轮）")
+
+        # 4. 等待下一轮（失败过多则降级间隔）
         _sleep_or_degrade(consecutive_failures)
 
 
@@ -172,7 +220,22 @@ def _sleep_or_degrade(consecutive_failures: int):
         time.sleep(interval)
 
 
+def _set_window_title(title: str):
+    """设置控制台窗口标题（Windows），方便在任务管理器中识别进程。"""
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleTitleW(title)
+    except Exception:
+        pass  # 非 Windows 或非 console 模式忽略
+
+
 def main():
+    # 从配置动态拼接窗口标题
+    domain = os.getenv("DOMAIN", "unknown")
+    rr = os.getenv("RR", "unknown")
+    full_domain = f"{rr}.{domain}".strip(".")
+    _set_window_title(f"DDNS-Watch: {full_domain}")
+
     parser = argparse.ArgumentParser(description="DDNS 轮询守护脚本")
     parser.add_argument("--once", action="store_true",
                         help="只执行一次检测（不进入轮询循环）")

@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 ddns.log
+.venv/

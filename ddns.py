@@ -29,6 +29,9 @@ from urllib.parse import urlencode
 import requests
 from dotenv import load_dotenv
 
+# ─── 切换到脚本所在目录 ─────────────────────────────────────
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
 # ─── 加载配置 ───────────────────────────────────────────────────
 load_dotenv()
 
@@ -42,11 +45,16 @@ FILTER_FOREIGN_IP = os.getenv("FILTER_FOREIGN_IP", "true").strip().lower() in ("
 FULL_DOMAIN = f"{RR}.{DOMAIN}".strip(".")
 
 # ─── 日志 ────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
+_log_formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+
+# 控制台 Handler（pythonw.exe 无控制台时静默跳过）
+_console_handler = logging.StreamHandler(sys.stdout)
+_console_handler.setFormatter(_log_formatter)
+
+logging.basicConfig(level=logging.INFO, handlers=[_console_handler])
 log = logging.getLogger("ddns")
 
 # ─── 常量 ────────────────────────────────────────────────────────
@@ -213,8 +221,14 @@ def add_domain_record(ip: str) -> None:
 
 
 # ─── 主逻辑 ──────────────────────────────────────────────────────
-def run_once() -> bool:
-    """执行一次 DDNS 检测与更新。返回 True=已更新/无需更新；False=被跳过或出错。"""
+def run_once() -> Optional[bool]:
+    """
+    执行一次 DDNS 检测与更新。
+    返回:
+      True   = 已更新或无需更新（正常）
+      False  = 执行出错
+      None   = 被跳过（如 VPN 过滤）
+    """
     try:
         # 1. 获取本机出网 IP
         current_ip = get_public_ip()
@@ -222,16 +236,16 @@ def run_once() -> bool:
         # 2. 检查是否为国内 IP（可通过 FILTER_FOREIGN_IP=false 关闭）
         if FILTER_FOREIGN_IP and not is_china_ip(current_ip):
             log.warning("⏭ 出网 IP 非中国大陆，跳过 DNS 更新（可能正处于 VPN 状态）")
-            return False
+            return None
 
         # 3. 查询阿里云 DNS 现有记录
         records = describe_domain_records()
-        log.info(f"查询到 {len(records)} 条匹配记录")
 
         if not records:
             # 3a. 无记录 → 新增
-            log.info(f"未找到 {FULL_DOMAIN} 的 {RECORD_TYPE} 记录，正在新增...")
+            log.info(f"📝 新增记录: {FULL_DOMAIN} → {current_ip}")
             add_domain_record(current_ip)
+            return True
         else:
             # 3b. 有记录 → 比对 & 更新
             record = records[0]
@@ -239,11 +253,11 @@ def run_once() -> bool:
             record_id = record.get("RecordId", "")
 
             if existing_ip == current_ip:
-                log.info(f"✓ IP 未变化 ({current_ip})，无需更新")
+                return True  # 无变化，静默通过
             else:
-                log.info(f"IP 已变化: {existing_ip} → {current_ip}，正在更新...")
+                log.info(f"🔄 更新记录: {FULL_DOMAIN} {existing_ip} → {current_ip}")
                 update_domain_record(record_id, current_ip)
-        return True
+                return True
 
     except Exception as e:
         log.error(f"执行失败: {e}")
